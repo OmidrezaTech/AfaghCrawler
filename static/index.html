@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#edf3f5">
+  <title>اطلاعیه‌ها | آفاق</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="top-identity">
+        <button type="button" class="icon-button menu-trigger" id="menu-trigger" data-action="open-menu" aria-label="باز کردن منو" aria-haspopup="dialog" aria-controls="navigation" aria-expanded="false"><span data-icon="menu"></span></button>
+        <a class="brand" href="/announcements">
+          <span class="brand-mark" data-icon="radar"></span>
+          <span><strong>آفاق<span class="brand-dot">.</span></strong><small>پایش اطلاعیه‌های رسمی</small></span>
+        </a>
+      </div>
+      <div class="top-actions">
+        <span class="today"><span data-icon="calendar"></span><span id="today"></span></span>
+        <button type="button" class="button secondary settings-shortcut" data-action="settings" aria-label="تنظیمات GapGPT" title="تنظیمات GapGPT"><span data-icon="spark"></span><span class="shortcut-label">تنظیمات GapGPT</span></button>
+      </div>
+    </div>
+  </header>
+
+  <main class="content">
+    <section id="announcements-page">
+      <div class="hero">
+        <div class="hero-copy">
+          <span class="hero-label"><span></span> پایش منابع رسمی</span>
+          <h1>رصد اطلاعیه‌ها</h1>
+          <p>اطلاعیه‌های منابع منتخب را یک‌جا رصد و برای انتشار آماده کنید.</p>
+          <a class="button hero-button" href="/sources?new=1"><span data-icon="plus"></span> افزودن منبع <span data-icon="chevron" class="hero-arrow"></span></a>
+        </div>
+      </div>
+
+      <div class="stats" aria-label="آمار اطلاعیه‌ها">
+        <button type="button" class="stat" data-action="stat" data-filter=""><span class="stat-icon blue" data-icon="news"></span><span><span class="stat-label">کل اطلاعیه‌ها</span><strong id="stat-total">۰</strong></span></button>
+        <button type="button" class="stat" data-action="stat" data-filter="new"><span class="stat-icon mint" data-icon="bell"></span><span><span class="stat-label">خوانده‌نشده</span><strong id="stat-unread">۰</strong></span></button>
+        <button type="button" class="stat" data-action="stat" data-filter="revised"><span class="stat-icon amber" data-icon="history"></span><span><span class="stat-label">اصلاحیه‌ها</span><strong id="stat-revised">۰</strong></span></button>
+        <a class="stat" href="/sources"><span class="stat-icon violet" data-icon="globe"></span><span><span class="stat-label">منابع فعال</span><strong id="stat-active">۰</strong></span></a>
+      </div>
+
+      <section class="panel" aria-labelledby="notices-heading">
+        <div class="panel-head">
+          <div><h2 id="notices-heading">فهرست اطلاعیه‌ها</h2><p id="notice-count" class="section-caption">اطلاعیه‌ها پس از بررسی منابع در اینجا دیده می‌شوند.</p></div>
+          <button type="button" class="button secondary refresh-button" data-action="refresh" aria-label="به‌روزرسانی"><span data-icon="refresh"></span> <span>به‌روزرسانی</span></button>
+        </div>
+        <form id="filters" class="filters" role="search">
+          <label class="search-field"><span data-icon="search"></span><input name="q" placeholder="جست‌وجو در عنوان یا متن…" aria-label="جست‌وجوی عنوان یا متن"></label>
+          <select name="source" aria-label="منبع"><option value="">همهٔ منابع</option></select>
+          <select name="status" aria-label="وضعیت اطلاعیه"><option value="">همهٔ وضعیت‌ها</option><option value="new">خوانده‌نشده</option><option value="read">خوانده‌شده</option><option value="revised">اصلاح‌شده</option></select>
+          <button type="button" class="button secondary filter-more" data-action="filters" aria-label="فیلترها" aria-expanded="false" aria-controls="advanced-filters"><span data-icon="filter"></span><span>فیلترها</span></button>
+          <div class="advanced-filters" id="advanced-filters" hidden>
+            <label>دسته‌بندی<select name="category"><option value="">همهٔ دسته‌ها</option></select></label>
+            <label>تحلیل<select name="ai"><option value="">همه</option><option value="pending">تحلیل نشده</option><option value="analyzed">تحلیل شده</option><option value="review">نیاز به بازبینی</option><option value="failed">خطا در تحلیل</option></select></label>
+            <label>دریافت از<input name="from" type="date" dir="ltr"></label>
+            <label>دریافت تا<input name="to" type="date" dir="ltr"></label>
+            <label>ترتیب<select name="sort"><option value="">جدیدترین</option><option value="old">قدیمی‌ترین</option></select></label>
+            <button type="button" class="button secondary" data-action="clear-filters">پاک کردن فیلترها</button>
+          </div>
+        </form>
+        <div id="notice-list" class="result-list" aria-live="polite" aria-busy="true"><p class="inline-loading">در حال بارگیری…</p></div>
+        <div id="pagination" class="pagination" hidden></div>
+      </section>
+    </section>
+
+    <section id="sources-page" hidden>
+      <div class="page-heading">
+        <div><span class="page-kicker"><span data-icon="globe"></span> مدیریت رصد</span><h1>منابع</h1><p>منابع رسمی را اضافه، بررسی و برای رصد زمان‌بندی کنید.</p></div>
+        <button type="button" class="button primary" data-action="source-add"><span data-icon="plus"></span> افزودن منبع</button>
+      </div>
+      <section class="panel" aria-labelledby="sources-heading">
+        <div class="panel-head"><div><h2 id="sources-heading">فهرست منابع</h2><p class="section-caption" id="source-count">منابع تأییدشده طبق زمان‌بندی بررسی می‌شوند.</p></div></div>
+        <form class="filters source-filters" id="source-filters" role="search">
+          <label class="search-field"><span data-icon="search"></span><input name="q" aria-label="جست‌وجوی نام یا نشانی منبع" placeholder="جست‌وجوی نام یا نشانی منبع…"></label>
+          <select name="status" aria-label="وضعیت منبع"><option value="">همهٔ منابع جاری</option><option value="active">فعال</option><option value="ready">آمادهٔ فعال‌سازی</option><option value="paused">متوقف</option><option value="pending">در انتظار تأیید</option><option value="error">دارای خطا</option><option value="archived">بایگانی</option></select>
+        </form>
+        <div id="source-list" class="result-list" aria-live="polite" aria-busy="true"><p class="inline-loading">در حال بارگیری…</p></div>
+      </section>
+    </section>
+  </main>
+
+  <dialog id="navigation" class="navigation" aria-labelledby="navigation-title">
+    <div class="menu-shell">
+      <div class="menu-head">
+        <h2 id="navigation-title">میز کار آفاق</h2>
+        <button type="button" class="icon-button" data-action="close-menu" aria-label="بستن منو" title="بستن منو" autofocus><span data-icon="close"></span></button>
+      </div>
+      <nav class="nav" aria-label="ناوبری آفاق">
+        <a href="/announcements" id="nav-announcements"><span class="nav-icon" data-icon="news"></span><span>اطلاعیه‌ها</span><span class="nav-arrow" data-icon="chevron"></span></a>
+        <a href="/sources" id="nav-sources"><span class="nav-icon" data-icon="globe"></span><span>منابع</span><span class="nav-arrow" data-icon="chevron"></span></a>
+        <hr>
+        <button type="button" data-action="settings"><span class="nav-icon" data-icon="spark"></span><span>تنظیمات GapGPT<small id="connection-label">تنظیم کلید API</small></span><span class="nav-arrow" data-icon="chevron"></span></button>
+        <a href="/docs"><span class="nav-icon" data-icon="code"></span><span>مستندات API<small lang="en" dir="ltr">Swagger UI</small></span><span class="nav-arrow" data-icon="chevron"></span></a>
+      </nav>
+      <p class="local-label"><span></span> اجرای محلی</p>
+    </div>
+  </dialog>
+  <dialog id="modal" aria-labelledby="modal-title"><div id="modal-content"></div></dialog>
+  <dialog id="drawer" class="drawer" dir="rtl" aria-labelledby="drawer-title"><div id="drawer-content"></div></dialog>
+  <div id="toast" class="toast" role="status" hidden></div>
+  <noscript>برای استفاده از آفاق، جاوااسکریپت مرورگر را فعال کنید.</noscript>
+</body>
+</html>

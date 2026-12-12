@@ -1,0 +1,32 @@
+.docs-brand { min-width: 100px; }
+.docs-heading { display: flex; align-items: center; justify-content: space-between; gap: 18px; padding: 23px 26px; border-radius: 20px; margin-bottom: 15px; background: #103341; color: #fff; }
+.docs-heading h1 { font-size: clamp(1.7rem, 3.2vw, 2.45rem); line-height: 1.25; font-weight: 820; margin-block: 4px 8px; }
+.docs-heading p { color: #d7e8eb; }
+.docs-heading .docs-kicker { text-align: start; width: fit-content; color: #a4f0db; font-size: .79rem; font-weight: 740; }
+.docs-schema { background: #d8f6e9; color: #0e4b46; }
+.docs-schema:hover { background: #b7efdc; }
+.docs-page .swagger-ui { font-family: Vazirmatn, Tahoma, sans-serif; }
+.docs-page .swagger-ui .info { display: none; }
+.docs-page .swagger-ui .wrapper { max-width: none; padding: 0; }
+.docs-page .swagger-ui .scheme-container { background: #fff; padding: 11px 15px; border: 1px solid var(--line); border-radius: 12px; box-shadow: none; margin-bottom: 12px; }
+.docs-page .swagger-ui .opblock-tag, .docs-page .swagger-ui .opblock-summary-description, .docs-page .swagger-ui .markdown p, .docs-page .swagger-ui .renderedMarkdown p { font-family: Vazirmatn, Tahoma, sans-serif; }
+.docs-page .swagger-ui .opblock-summary-description { direction: rtl; text-align: start; }
+.docs-page .swagger-ui .opblock-tag { padding-inline: 8px; }
+.docs-page .swagger-ui .opblock-summary-control { min-height: 42px; }
+.docs-page .swagger-ui .opblock-summary-path { overflow-wrap: anywhere; }
+.docs-page .swagger-ui .opblock .opblock-summary-method { border-radius: 7px; }
+.docs-page .swagger-ui .opblock-get .opblock-summary-method { background: #215993; }
+.docs-page .swagger-ui .opblock-post .opblock-summary-method { background: #147559; }
+.docs-page .swagger-ui .opblock-patch .opblock-summary-method { background: #10766e; }
+.docs-page .swagger-ui .opblock { border-radius: 10px; }
+.docs-page .swagger-ui .opblock .opblock-section-header { background: #fff9; }
+.docs-page .swagger-ui .opblock-description-wrapper { direction: rtl; }
+
+@media (max-width: 620px) {
+  .docs-heading { flex-wrap: wrap; padding: 16px; }
+  .docs-page .swagger-ui .opblock-summary-control { flex-wrap: wrap; justify-content: start; }
+  .docs-page .swagger-ui .opblock-summary-description { width: 100%; padding-inline: 3px; }
+  .docs-page .swagger-ui .opblock-summary-path { padding-inline: 4px; }
+  .docs-page .swagger-ui .opblock .opblock-summary-method { min-width: 60px; }
+  .docs-page .swagger-ui .opblock-body { overflow: auto; }
+}
