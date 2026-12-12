@@ -32,10 +32,3 @@
 - تحلیل خودکار در حالت اولیه خاموش است. در صورت فعال بودن، متن عمومی نسخه‌های تازه برای تحلیل به GapGPT فرستاده می‌شود. تولید پیش‌نویس با درخواست شما انجام می‌شود و کپی متن برای انتشار دستی در دسترس است. [شرایط استفادهٔ GapGPT](https://aigap.app/rules)
 
 فونت وزیرمتن با مجوز SIL OFL همراه برنامه است. تصویر رادار در `static/radar.png` برای آفاق با ابزار داخلی imagegen ساخته شده است.
-
-<details>
-<summary>پرامپت تولید تصویر سربرگ</summary>
-
-> Create a wide landscape bitmap hero illustration for Afagh, a Persian dashboard which monitors public announcements. Visual: premium dark midnight-blue digital terrain with realistic illuminated turquoise radar scanning rings drawn onto fine 3D oceanic topographic contour lines, and a handful of subtle light points. Cinematic restrained professional look, near-black indigo background (#10243d), teal highlights (#5ce5cf), sophisticated delicate lines. The radar and brightest texture should sit left-of-center, fade naturally to smooth very dark navy on the right so Persian copy can be layered there. Place everything in a shallow horizontal band suitable for cropping to a 4:1 banner. No text, numbers, labels, watermarks or UI chrome. Render as one edge-to-edge atmospheric artwork.
-
-</details>
