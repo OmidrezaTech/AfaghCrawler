@@ -9,26 +9,33 @@ import threading
 import time
 import traceback
 import webbrowser
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
+import editorial
 import gapgpt
 import storage
+from ai_jobs import AIQueue, AI_WORKERS
 from api_schema import OPENAPI
-from crawler import CrawlError, collect
+from crawler import CrawlError, collect, source_host
 from storage import AppError
 
 STATIC = storage.ROOT / "static"
 SWAGGER_ASSETS = {"swagger-ui-bundle.js", "swagger-ui.css"}
 CONTENT_POLICY = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 SOURCE_ROUTE = re.compile(r"/api/sources/(\d{1,12})(?:/(test|crawl|activate|pause|archive|restore))?")
-NOTICE_ROUTE = re.compile(r"/api/announcements/(\d{1,12})(?:/(read|analysis|drafts))?")
-DRAFT_ROUTE = re.compile(r"/api/drafts/(\d{1,12})")
+NOTICE_ROUTE = re.compile(r"/api/announcements/(\d{1,12})(?:/(read|analysis|drafts|review))?")
+DRAFT_ROUTE = re.compile(r"/api/drafts/(\d{1,12})(?:/(production))?")
 SETTINGS_LOCK = threading.RLock()
 SOURCE_LOCK = threading.Lock()
-CRAWL_LOCK = threading.Lock()
-AI_LOCK = threading.Lock()
-RUNNING_SOURCES = set()
+AI_JOB_ROUTE = re.compile(r"/api/ai/jobs/([a-f0-9]{32})")
+AI_JOBS = AIQueue()
+MAX_SOURCE_JOBS = 4
+MAX_AUTOMATIC_SOURCE_JOBS = 3
+MAX_QUEUED_SOURCE_JOBS = 32
+RUNNING_SOURCES = {}
+QUEUED_SOURCES = {}
 SESSION_KEY = ""
 BASE_URL = gapgpt.BASE
 
@@ -53,7 +60,16 @@ def get_ai_settings():
 
 def public_settings():
     key, base, model = get_ai_settings()
-    return {"has_key": bool(key), "model": model, "base": base, "automatic": storage.setting("automatic", "0") == "1"}
+    return {
+        "has_key": bool(key), "model": model, "base": base, "reasoning_effort": gapgpt.REASONING_EFFORT,
+        "automatic": storage.setting("automatic", "0") == "1",
+        "automatic_drafts": storage.setting("automatic_drafts", "0") == "1",
+        "automatic_sources": storage.setting("automatic_sources", "1") == "1",
+        "source_updates": storage.source_updates_enabled(),
+        "ai_concurrency": AI_WORKERS,
+        "checks_per_day": int(storage.setting("checks_per_day", storage.DEFAULT_CHECKS_PER_DAY)),
+        "editorial": True,
+    }
 
 
 def ai_form(data):
@@ -71,59 +87,100 @@ def save_ai(data):
     global SESSION_KEY
     with SETTINGS_LOCK:
         key, model = ai_form(data)
-        automatic = data.get("automatic", False)
+        automatic = data.get("automatic", storage.setting("automatic", "0") == "1")
+        automatic_drafts = data.get("automatic_drafts", storage.setting("automatic_drafts", "0") == "1")
         clear = data.get("clear", False)
-        if not isinstance(automatic, bool) or not isinstance(clear, bool):
+        if not all(isinstance(value, bool) for value in (automatic, automatic_drafts, clear)):
             raise AppError("تنظیمات GapGPT معتبر نیست.")
-        storage.save_settings({"model": model, "automatic": "1" if automatic and key and not clear else "0"})
+        preferences = {"model": model, "automatic": "1" if automatic and not clear else "0",
+                       "automatic_drafts": "1" if automatic_drafts and not clear else "0"}
+        for field in ("automatic_sources", "source_updates"):
+            if field in data:
+                if not isinstance(data[field], bool):
+                    raise AppError("تنظیم بررسی منابع معتبر نیست.")
+                preferences[field] = "1" if data[field] else "0"
+        if "checks_per_day" in data:
+            preferences["checks_per_day"] = str(storage.integer(
+                data["checks_per_day"], 1, storage.MAX_CHECKS_PER_DAY, "تعداد بررسی روزانه باید بین ۱ و ۲۴ باشد.",
+            ))
+        if "source_updates" in preferences:
+            with SOURCE_LOCK:
+                storage.save_settings(preferences)
+                if preferences["source_updates"] == "0":
+                    QUEUED_SOURCES.clear()
+        else:
+            storage.save_settings(preferences)
         SESSION_KEY = "" if clear else key
     return public_settings()
 
 
 def check_ai(data):
     key, model = ai_form(data)
-    choices = gapgpt.models(key, BASE_URL)
     if data.get("generate") is True:
-        gapgpt.completion(key, BASE_URL, model, "در یک واژه به فارسی پاسخ بده.", {"پیام": "سلام"})
-    return {"models": choices, "model_found": model in choices, "generation_checked": data.get("generate") is True}
+        output = gapgpt.responses(key, BASE_URL, model, "Write a short bedtime story")
+        return {"models": [], "model_found": True, "generation_checked": True, "output_text": output[:4000]}
+    choices = gapgpt.models(key, BASE_URL)
+    return {"models": choices, "model_found": model in choices, "generation_checked": False}
 
 
-def source_action(source_id, action, scheduled=False):
+def reserve_source(row, limit):
+    source_id, host = row["id"], source_host(row["url"])
+    if len(RUNNING_SOURCES) >= limit or source_id in RUNNING_SOURCES or host in RUNNING_SOURCES.values():
+        return False
+    RUNNING_SOURCES[source_id] = host
+    return True
+
+
+def source_action(source_id, action):
     with SOURCE_LOCK:
+        if action in ("test", "crawl", "activate", "pause") and not storage.source_updates_enabled():
+            raise AppError("به‌روزرسانی منابع خاموش است.", 409)
         if source_id in RUNNING_SOURCES:
             raise AppError("این منبع در حال بررسی است.", 409)
         row = storage.source(source_id)
         if action in ("activate", "pause", "archive", "restore"):
-            return storage.set_source_status(source_id, action)
-        if row["status"] == "archived" or (scheduled and row["status"] != "active"):
+            result = storage.set_source_status(source_id, action)
+            QUEUED_SOURCES.pop(source_id, None)
+            return result
+        if row["status"] == "archived":
             raise AppError("این منبع برای بررسی فعال نیست.", 409)
         if action == "crawl" and not row["tested"]:
             raise AppError("ابتدا اتصال منبع را تست کنید.")
-        if row["retry_until"] > time.time():
-            raise AppError("منبع درخواست کرده کمی بعد دوباره بررسی شود.", 429)
-        if not CRAWL_LOCK.acquire(blocking=False):
-            raise AppError("یک بررسی در حال اجراست. کمی بعد دوباره تلاش کنید.", 409)
-        RUNNING_SOURCES.add(source_id)
+        if source_id in QUEUED_SOURCES:
+            return {"queued": True}
+        if row["cooldown_until"] > storage.now() or not reserve_source(row, MAX_SOURCE_JOBS):
+            if len(QUEUED_SOURCES) >= MAX_QUEUED_SOURCE_JOBS:
+                raise AppError("صف بررسی منابع پر است. کمی بعد دوباره تلاش کنید.", 429)
+            QUEUED_SOURCES[source_id] = action
+            return {"queued": True}
+    return collect_source(row, action)
+
+
+def collect_source(row, action):
+    source_id = row["id"]
+    connecting = action == "connect"
     try:
-        items, warnings, retry = collect(row, preview=action == "test")
+        items, warnings, retry = collect(row, preview=action == "test", strict=connecting)
         if not items:
             raise CrawlError(warnings[0] if warnings else "اطلاعیه‌ای پیدا نشد.", retry)
-        warning = " ".join(warnings) or None
-        if action == "test":
+        warning = " ".join(dict.fromkeys(warnings)) or None
+        preview = None
+        if action == "test" or connecting:
             example = {"title": items[0].title, "url": items[0].url, "excerpt": items[0].text[:240], "published": items[0].published, "robots": "مجاز"}
-            storage.finish_test(source_id, storage.dump(example), warning, retry)
+            preview = storage.dump(example)
+        if action == "test":
+            storage.finish_test(source_id, preview, warning, retry)
             return example
-        return storage.record_scan(row, items, warning, retry)
+        return storage.record_scan(row, items, warning, retry, connection_preview=preview)
     except CrawlError as error:
         if action == "test":
-            storage.finish_test(source_id, None, str(error), error.retry_after)
+            storage.finish_test(source_id, None, str(error), error.retry_after, transient=error.transient)
         else:
-            storage.record_scan(row, [], str(error), error.retry_after)
+            storage.record_scan(row, [], str(error), error.retry_after, transient=error.transient)
         raise AppError(str(error), 422) from None
     finally:
         with SOURCE_LOCK:
-            RUNNING_SOURCES.remove(source_id)
-            CRAWL_LOCK.release()
+            RUNNING_SOURCES.pop(source_id, None)
 
 
 def requested_version(data):
@@ -131,44 +188,55 @@ def requested_version(data):
 
 
 def run_analysis(notice_id, data, scheduled=False):
-    if not AI_LOCK.acquire(blocking=False):
-        raise AppError("یک درخواست هوش مصنوعی در حال اجراست. کمی بعد دوباره تلاش کنید.", 409)
+    item = storage.notice(notice_id, requested_version(data))
+    settings = get_ai_settings()
+    if not settings[0]:
+        raise AppError("ابتدا کلید API را در تنظیمات GapGPT وارد کنید.")
+    if item["analysis"] and item["model"] == settings[2] and (data.get("force") is not True or scheduled):
+        return editorial.notice_view(item)
+    if scheduled and (item["ai_state"] != "pending" or item["version"] != item["current_version"]):
+        return editorial.notice_view(item)
     try:
-        item = storage.notice(notice_id, requested_version(data))
-        settings = get_ai_settings()
-        if not settings[0]:
-            raise AppError("ابتدا کلید API را در تنظیمات GapGPT وارد کنید.")
-        if item["analysis"] and item["model"] == settings[2] and (data.get("force") is not True or scheduled):
-            return item
-        if scheduled and item["ai_state"] != "pending":
-            return item
-        try:
-            analysis = gapgpt.analyze(settings, item)
-        except AppError as error:
-            storage.set_analysis(notice_id, item["version"], "failed", item["model"], error=str(error))
-            raise
-        state = "review" if analysis["needs_review"] else "analyzed"
-        storage.set_analysis(notice_id, item["version"], state, settings[2], analysis)
-        return storage.notice(notice_id, item["version"])
-    finally:
-        AI_LOCK.release()
+        analysis = gapgpt.analyze(settings, item)
+    except AppError as error:
+        storage.set_analysis(notice_id, item["version"], "failed", item["model"], error=str(error))
+        raise
+    state = "review" if analysis["needs_review"] else "analyzed"
+    storage.set_analysis(notice_id, item["version"], state, settings[2], analysis)
+    return editorial.notice_view(storage.notice(notice_id, item["version"]))
 
 
-def generate_draft(notice_id, data):
+def generate_draft(notice_id, data, automatic=False):
+    format_name = draft_format(data)
+    item = storage.notice(notice_id, requested_version(data))
+    if item["version"] != item["current_version"]:
+        raise AppError("برای نسخهٔ جاری اطلاعیه پیش‌نویس بسازید.", 409)
+    if automatic and (item["drafts"] or item["editorial"]["validity"] == "hold"):
+        return None
+    settings = get_ai_settings()
+    body = gapgpt.draft(settings, item, format_name)
+    return storage.create_draft(item, format_name, body, settings[2])
+
+
+def draft_format(data):
     format_name = data.get("format")
     if not isinstance(format_name, str) or format_name not in gapgpt.FORMATS:
         raise AppError("قالب محتوا را انتخاب کنید.")
-    if not AI_LOCK.acquire(blocking=False):
-        raise AppError("یک درخواست هوش مصنوعی در حال اجراست. کمی بعد دوباره تلاش کنید.", 409)
-    try:
-        item = storage.notice(notice_id, requested_version(data))
-        if item["version"] != item["current_version"]:
-            raise AppError("برای نسخهٔ جاری اطلاعیه پیش‌نویس بسازید.", 409)
-        settings = get_ai_settings()
-        body = gapgpt.draft(settings, item, format_name)
-        return storage.create_draft(item, format_name, body, settings[2])
-    finally:
-        AI_LOCK.release()
+    return format_name
+
+
+def queue_ai(notice_id, action, data, automatic=False):
+    item = storage.notice(notice_id, requested_version(data))
+    if not get_ai_settings()[0]:
+        raise AppError("ابتدا کلید API را در تنظیمات GapGPT وارد کنید.")
+    version = item["version"]
+    payload = {**data, "version": version}
+    if action == "analysis":
+        return AI_JOBS.submit((notice_id, version, action, None), lambda: run_analysis(notice_id, payload, automatic))
+    format_name = draft_format(data)
+    if version != item["current_version"]:
+        raise AppError("برای نسخهٔ جاری اطلاعیه پیش‌نویس بسازید.", 409)
+    return AI_JOBS.submit((notice_id, version, action, format_name), lambda: generate_draft(notice_id, payload, automatic))
 
 
 def schedule(stopped, task, interval):
@@ -181,17 +249,51 @@ def schedule(stopped, task, interval):
             traceback.print_exc()
 
 
-def scheduled_crawl():
-    source_id = storage.due_source()
-    if source_id is not None:
-        source_action(source_id, "crawl", scheduled=True)
+def run_source_job(row, action):
+    try:
+        collect_source(row, action)
+    except AppError:
+        pass
+    except Exception:
+        traceback.print_exc()
+
+
+def scheduled_crawl(pool):
+    with SOURCE_LOCK:
+        if not storage.source_updates_enabled():
+            return
+        for source_id, action in list(QUEUED_SOURCES.items()):
+            if len(RUNNING_SOURCES) >= MAX_SOURCE_JOBS:
+                break
+            row = storage.source(source_id)
+            if row["status"] == "archived" or (action == "crawl" and not row["tested"]):
+                QUEUED_SOURCES.pop(source_id)
+            elif row["cooldown_until"] <= storage.now() and reserve_source(row, MAX_SOURCE_JOBS):
+                QUEUED_SOURCES.pop(source_id)
+                pool.submit(run_source_job, row, action)
+        if len(RUNNING_SOURCES) >= MAX_AUTOMATIC_SOURCE_JOBS:
+            return
+        for row in storage.due_sources():
+            if len(RUNNING_SOURCES) >= MAX_AUTOMATIC_SOURCE_JOBS:
+                break
+            if row["id"] not in QUEUED_SOURCES and reserve_source(row, MAX_AUTOMATIC_SOURCE_JOBS):
+                pool.submit(run_source_job, row, "connect" if row["status"] == "pending" else "crawl")
 
 
 def scheduled_analysis():
     if get_ai_settings()[0] and storage.setting("automatic", "0") == "1":
         item = storage.due_analysis()
         if item:
-            run_analysis(item["id"], {"version": item["current_version"]}, scheduled=True)
+            id, version = item["id"], item["current_version"]
+            try:
+                analysis, _ = queue_ai(id, "analysis", {"version": version}, automatic=True)
+                updated = analysis.future.result()
+                if updated["analysis"] and updated["current_version"] == version and storage.setting("automatic_drafts", "0") == "1":
+                    format_name = {"P0": "story", "P3": "reels"}.get(updated["editorial"]["priority"], "instagram")
+                    draft, _ = queue_ai(id, "drafts", {"version": version, "format": format_name}, automatic=True)
+                    draft.future.result()
+            except CancelledError:
+                pass
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -243,7 +345,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send(file.read_bytes(), mime=mime, swagger_page=swagger_page)
 
     def route(self, method, path, query):
-        if method == "GET" and path in ("/", "/announcements", "/sources"):
+        if method == "GET" and (path in ("/", "/announcements", "/sources", "/settings", "/production")
+                                or re.fullmatch(r"/announcements/\d{1,12}", path)):
             self.file("index.html")
             return
         if method == "GET" and path in ("/docs", "/docs/"):
@@ -269,12 +372,23 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/sources":
             if method == "GET":
                 with SOURCE_LOCK:
-                    result = [{**row, "running": row["id"] in RUNNING_SOURCES} for row in storage.sources()]
+                    result = [{**row, "running": row["id"] in RUNNING_SOURCES, "queued": row["id"] in QUEUED_SOURCES}
+                              for row in storage.sources()]
                 return self.respond(result)
             if method == "POST":
                 return self.respond(storage.save_source(self.body()), 201)
         if path == "/api/announcements" and method == "GET":
             return self.respond(storage.list_notices(query))
+        if path == "/api/editorial" and method == "GET":
+            return self.respond(editorial.report())
+        if method == "GET" and path == "/api/ai/jobs":
+            notice_id = storage.integer(query.get("notice_id"), 1, 999999999999, "شناسهٔ اطلاعیه معتبر نیست.")
+            version = requested_version(query)
+            if version is None:
+                raise AppError("نسخهٔ اطلاعیه را مشخص کنید.")
+            return self.respond(AI_JOBS.for_notice(notice_id, version))
+        if method == "GET" and (match := AI_JOB_ROUTE.fullmatch(path)):
+            return self.respond(AI_JOBS.status(match[1], with_result=True))
         if match := SOURCE_ROUTE.fullmatch(path):
             source_id, action = int(match[1]), match[2]
             if method == "PATCH" and action is None:
@@ -282,23 +396,41 @@ class Handler(BaseHTTPRequestHandler):
                 with SOURCE_LOCK:
                     if source_id in RUNNING_SOURCES:
                         raise AppError("منبع در حال بررسی است. کمی بعد دوباره تلاش کنید.", 409)
-                    return self.respond(storage.save_source(data, source_id))
+                    result = storage.save_source(data, source_id)
+                    QUEUED_SOURCES.pop(source_id, None)
+                    return self.respond(result)
             if method == "POST" and action:
                 self.body()
-                return self.respond(source_action(source_id, action))
+                result = source_action(source_id, action)
+                return self.respond(result, 202 if result.get("queued") else 200)
         if match := NOTICE_ROUTE.fullmatch(path):
             notice_id, action = int(match[1]), match[2]
             if method == "GET" and action is None:
-                return self.respond(storage.notice(notice_id, requested_version(query)))
+                version = requested_version(query)
+                # Read job states before storage so a completed job always has its saved result in the response.
+                jobs = AI_JOBS.for_notice(notice_id, version)
+                item = editorial.notice_view(storage.notice(notice_id, version))
+                return self.respond({**item, "ai_jobs": [job for job in jobs if job["version"] == item["version"]]})
+            if method == "PATCH" and action == "review":
+                data = self.body()
+                version = requested_version(data)
+                if version is None:
+                    raise AppError("نسخهٔ اطلاعیه را مشخص کنید.")
+                return self.respond(editorial.save_review(notice_id, version, data))
             if method == "PATCH" and action == "read":
                 storage.mark_read(notice_id, self.body().get("read"))
                 return self.respond({"ok": True})
-            if method == "POST" and action == "analysis":
-                return self.respond(run_analysis(notice_id, self.body()))
-            if method == "POST" and action == "drafts":
-                return self.respond(generate_draft(notice_id, self.body()), 201)
+            if method == "POST" and action in ("analysis", "drafts"):
+                data = self.body()
+                job, available = queue_ai(notice_id, action, data)
+                if data.get("async") is True or not available:
+                    return self.respond({"job": AI_JOBS.status(job.id)}, 202)
+                return self.respond(job.future.result(), 201 if action == "drafts" else 200)
         if method == "PATCH" and (match := DRAFT_ROUTE.fullmatch(path)):
-            return self.respond(storage.save_draft(int(match[1]), self.body()))
+            draft_id = int(match[1])
+            if match[2] == "production":
+                return self.respond(editorial.update_production(draft_id, self.body()))
+            return self.respond(editorial.draft_view(storage.save_draft(draft_id, self.body())))
         raise AppError("صفحه یا عملیات پیدا نشد.", 404)
 
     def dispatch(self, method):
@@ -343,16 +475,18 @@ def main():
     config = load_config()
     SESSION_KEY = config.get("GAPGPT_API_KEY", "")
     BASE_URL = config.get("GAPGPT_BASE_URL", gapgpt.BASE).rstrip("/")
-    if BASE_URL not in {gapgpt.BASE, gapgpt.BACKUP_BASE}:
+    if BASE_URL not in gapgpt.ALLOWED_BASES:
         parser.error("GAPGPT_BASE_URL must use an official GapGPT endpoint")
     if config.get("AI_MODEL"):
         os.environ["AI_MODEL"] = config["AI_MODEL"]
     stopped = threading.Event()
-    with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
+    with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server, ThreadPoolExecutor(max_workers=MAX_SOURCE_JOBS) as pool:
         url = f"http://127.0.0.1:{server.server_port}"
         print(f"AfaghCrawler: {url}   (Ctrl+C to stop)", flush=True)
-        for task, interval in ((scheduled_crawl, 8), (scheduled_analysis, 45)):
-            threading.Thread(target=schedule, args=(stopped, task, interval), daemon=True).start()
+        crawler_thread = threading.Thread(target=schedule, args=(stopped, lambda: scheduled_crawl(pool), 3), daemon=True)
+        crawler_thread.start()
+        analysis_thread = threading.Thread(target=schedule, args=(stopped, scheduled_analysis, 45), daemon=True)
+        analysis_thread.start()
         if args.open:
             threading.Timer(0.25, webbrowser.open, args=(url,)).start()
         try:
@@ -361,6 +495,9 @@ def main():
             pass
         finally:
             stopped.set()
+            crawler_thread.join()
+            AI_JOBS.close()
+            analysis_thread.join()
 
 
 if __name__ == "__main__":
